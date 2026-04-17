@@ -64,31 +64,6 @@ check_tailscale_daemon() {
     [ "$state" = "Running" ]
 }
 
-# Requête DNS UDP directe vers 100.100.100.100 pour tester MagicDNS
-check_tailscale_dns() {
-    python3 - <<'PYEOF' 2>/dev/null
-import socket, struct, time
-
-def build_query(name):
-    tid = 0xAB12
-    flags = 0x0100  # recursion desired
-    parts = name.encode().split(b'.')
-    qname = b''.join(bytes([len(p)]) + p for p in parts) + b'\x00'
-    return struct.pack('>HHHHHH', tid, flags, 1, 0, 0, 0) + qname + struct.pack('>HH', 1, 1)
-
-try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(4)
-    s.sendto(build_query('TAILSCALE_TEST_HOST'), ('TAILSCALE_DNS_IP', 53))
-    data, _ = s.recvfrom(512)
-    # RCODE is in lower 4 bits of byte 3 of the header; 0=ok, 3=NXDOMAIN — both mean DNS answered
-    rcode = data[3] & 0x0F
-    exit(0 if rcode in (0, 3) else 1)
-except Exception:
-    exit(1)
-PYEOF
-}
-
 restart_tailscale() {
     log "Redémarrage tailscaled..."
     sudo systemctl restart tailscaled
@@ -119,34 +94,6 @@ Durée totale : $duration_fmt
 
 main() {
     mkdir -p "$(dirname "$LOG_FILE")"
-
-    # Remplace les placeholders dans check_tailscale_dns par les vraies valeurs
-    # (évite d'exposer des variables bash dans le heredoc Python)
-    local dns_check_script
-    dns_check_script=$(sed \
-        -e "s/TAILSCALE_TEST_HOST/$TS_TEST_HOST/" \
-        -e "s/TAILSCALE_DNS_IP/$TAILSCALE_DNS/" \
-        <<'PYEOF'
-import socket, struct
-
-def build_query(name):
-    tid = 0xAB12
-    flags = 0x0100
-    parts = name.encode().split(b'.')
-    qname = b''.join(bytes([len(p)]) + p for p in parts) + b'\x00'
-    return struct.pack('>HHHHHH', tid, flags, 1, 0, 0, 0) + qname + struct.pack('>HH', 1, 1)
-
-try:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(4)
-    s.sendto(build_query('TAILSCALE_TEST_HOST'), ('TAILSCALE_DNS_IP', 53))
-    data, _ = s.recvfrom(512)
-    rcode = data[3] & 0x0F
-    exit(0 if rcode in (0, 3) else 1)
-except Exception:
-    exit(1)
-PYEOF
-    )
 
     # --- 1. Vérification internet ---
     if check_internet; then
