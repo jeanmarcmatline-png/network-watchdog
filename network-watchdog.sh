@@ -52,7 +52,7 @@ format_duration() {
 }
 
 check_internet() {
-    ping -c "$PING_COUNT" -W "$PING_TIMEOUT" "$PING_TARGET" > /dev/null 2>&1
+    ping -I "$ETH_IFACE" -c "$PING_COUNT" -W "$PING_TIMEOUT" "$PING_TARGET" > /dev/null 2>&1
 }
 
 # Vérifie l'état du démon Tailscale via tailscale status --json
