@@ -1,12 +1,14 @@
 #!/bin/bash
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONIOENCODING=utf-8
 # =============================================================================
-# network-watchdog.sh — Surveillance internet + Tailscale/DNS (Ethernet)
+# network-watchdog.sh — Surveillance internet + Tailscale/DNS + température
 #
 # Vérifie toutes les 10 minutes (via cron) :
 #   1. Connectivité internet (ping 8.8.8.8)
 #   2. Démon tailscaled (BackendState == Running)
 #   3. DNS MagicDNS (requête UDP directe vers 100.100.100.100)
+#   4. Température CPU (alerte si > TEMP_ALERT_C)
+#   5. Throttling actif (sous-tension ou surchauffe temps réel)
 # En cas de problème Tailscale : redémarre tailscaled et reverifie.
 # =============================================================================
 
@@ -20,9 +22,13 @@ TAILSCALE_DNS="100.100.100.100"
 # Nom de machine Tailscale connue à résoudre pour tester le DNS
 TS_TEST_HOST="raspberrypi"
 
+TEMP_ALERT_C=82
+TEMP_ALERT_DURATION_SECS=$(( 20 * 60 ))
 LOG_FILE="$HOME/watchdog/watchdog.log"
 STATE_INTERNET="$HOME/watchdog/.down_internet.flag"
 STATE_TAILSCALE="$HOME/watchdog/.down_tailscale.flag"
+STATE_TEMP="$HOME/watchdog/.high_temp.flag"
+STATE_TEMP_ALERTED="$HOME/watchdog/.high_temp_alerted.flag"
 MAIL_SCRIPT="$HOME/watchdog/network-watchdog-mail.py"
 HOSTNAME_SHORT="$(hostname -s)"
 
@@ -32,7 +38,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
 
 send_email() {
     local subject="$1" body="$2"
-    if python3 "$MAIL_SCRIPT" "$subject" "$body" >> "$LOG_FILE" 2>&1; then
+    if python3 "$MAIL_SCRIPT" "$subject" "$body" > /dev/null 2>> "$LOG_FILE"; then
         log "Email envoyé : $subject"
     else
         log "AVERTISSEMENT : échec envoi email (réseau peut-être encore instable)"
@@ -49,6 +55,16 @@ format_duration() {
     local secs="$1"
     local h=$(( secs / 3600 )) m=$(( (secs % 3600) / 60 )) s=$(( secs % 60 ))
     (( h > 0 )) && echo "${h}h ${m}min" || (( m > 0 )) && echo "${m}min ${s}s" || echo "${s}s"
+}
+
+get_temp_c() {
+    local raw
+    raw=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
+    echo $(( raw / 1000 ))
+}
+
+get_throttled_mask() {
+    vcgencmd get_throttled 2>/dev/null | grep -oP '0x[0-9a-fA-F]+' || echo "0x0"
 }
 
 check_internet() {
@@ -149,7 +165,80 @@ Vérification manuelle requise.
         fi
     fi
 
-    # --- 3. Vérification DNS MagicDNS (seulement si démon OK et internet OK) ---
+    # --- 3. Vérification température CPU ---
+    local temp_c
+    temp_c=$(get_temp_c)
+    if (( temp_c >= TEMP_ALERT_C )); then
+        if [ ! -f "$STATE_TEMP" ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S')" > "$STATE_TEMP"
+            log "Température élevée : ${temp_c}°C — surveillance démarrée (seuil : ${TEMP_ALERT_C}°C)"
+        else
+            local elapsed high_since
+            high_since=$(cat "$STATE_TEMP")
+            elapsed=$(seconds_since "$high_since")
+            if (( elapsed >= TEMP_ALERT_DURATION_SECS )) && [ ! -f "$STATE_TEMP_ALERTED" ]; then
+                touch "$STATE_TEMP_ALERTED"
+                log "SURCHAUFFE CONFIRMÉE ($(format_duration $elapsed)) — température : ${temp_c}°C"
+                send_email \
+                    "[Watchdog $HOSTNAME_SHORT] Surchauffe CPU détectée" \
+                    "Hôte        : $HOSTNAME_SHORT
+Température : ${temp_c}°C (seuil : ${TEMP_ALERT_C}°C)
+Surchauffe depuis : $high_since (durée : $(format_duration $elapsed))
+
+Vérifiez le ventilateur et la ventilation du boîtier.
+-- Network Watchdog"
+            else
+                log "Température élevée : ${temp_c}°C (depuis $high_since, $(format_duration $elapsed))"
+            fi
+        fi
+    else
+        if [ -f "$STATE_TEMP" ]; then
+            local high_since duration_fmt
+            high_since=$(cat "$STATE_TEMP")
+            duration_fmt=$(format_duration $(seconds_since "$high_since"))
+            if [ -f "$STATE_TEMP_ALERTED" ]; then
+                rm -f "$STATE_TEMP" "$STATE_TEMP_ALERTED"
+                log "Température normalisée : ${temp_c}°C (durée : $duration_fmt depuis $high_since)"
+                send_email \
+                    "[Watchdog $HOSTNAME_SHORT] Température normalisée" \
+                    "Hôte        : $HOSTNAME_SHORT
+Température : ${temp_c}°C
+Durée alerte : $duration_fmt (depuis $high_since)
+
+-- Network Watchdog"
+            else
+                rm -f "$STATE_TEMP"
+                log "Spike température résorbé : ${temp_c}°C (durée : $duration_fmt) — pas d'alerte envoyée"
+            fi
+        else
+            log "Température OK : ${temp_c}°C"
+        fi
+    fi
+
+    # --- 3b. Vérification throttling actif ---
+    local throttled_hex throttled_val current_bits
+    throttled_hex=$(get_throttled_mask)
+    throttled_val=$(( throttled_hex ))
+    current_bits=$(( throttled_val & 0xF ))
+    if (( current_bits != 0 )); then
+        local reasons=""
+        (( current_bits & 0x1 )) && reasons+="sous-tension "
+        (( current_bits & 0x2 )) && reasons+="fréquence-bridée "
+        (( current_bits & 0x4 )) && reasons+="throttling-actif "
+        (( current_bits & 0x8 )) && reasons+="limite-température-douce "
+        log "THROTTLING ACTIF (${throttled_hex}) : ${reasons}— température : ${temp_c}°C"
+        send_email \
+            "[Watchdog $HOSTNAME_SHORT] Throttling CPU actif" \
+            "Hôte        : $HOSTNAME_SHORT
+Code        : ${throttled_hex}
+Causes      : ${reasons}
+Température : ${temp_c}°C
+Détecté à   : $(date '+%Y-%m-%d %H:%M:%S')
+
+-- Network Watchdog"
+    fi
+
+    # --- 4. Vérification DNS MagicDNS (seulement si démon OK et internet OK) ---
     if $ts_daemon_ok && check_internet; then
         if ! python3 - <<PYEOF 2>/dev/null
 import socket, struct
